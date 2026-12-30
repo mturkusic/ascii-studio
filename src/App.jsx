@@ -29,6 +29,12 @@ import {
 
 // Color Themes (Luxury Gold is default for Santa)
 const COLOR_THEMES = {
+  original: {
+    id: 'original',
+    label: 'Original Foto',
+    preview: '#ff8a5c',
+    glow: 'rgba(255, 138, 92, 0.6)'
+  },
   matrix: {
     id: 'matrix',
     label: 'Matrix Green',
@@ -83,14 +89,20 @@ export default function App() {
   const stageRef = useRef(null);
   const particlesRef = useRef([]);
   const imgBoundsRef = useRef({ x: 0, y: 0, w: 0, h: 0 });
-  const animRef = useRef(null);
   const startTimeRef = useRef(0);
-  const lastFrameTimeRef = useRef(0);
   const fpsRef = useRef(60);
   const mouseRef = useRef({ x: -9999, y: -9999, active: false });
   const mediaRecorderRef = useRef(null);
   const recordedChunksRef = useRef([]);
   const explodeImpulseRef = useRef(0);
+  const offscreenRef = useRef(null);
+  const videoRef = useRef(null);
+  const spritesRef = useRef(new Map());
+  const zoomRef = useRef(1);
+  const viewRef = useRef({ focusX: 0, focusY: 0, zoom: 1 });
+  const pinchRef = useRef(0);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [userText, setUserText] = useState('SRETNA|NOVA|2027!');
 
   // Image & Preset State
   const [imageObj, setImageObj] = useState(null);
@@ -141,7 +153,8 @@ export default function App() {
     total: 22,
     phase: 'Spremno',
     currentZoom: 1.0,
-    fps: 60
+    fps: 60,
+    points: 0
   });
 
   // Bilingual Dictionary
@@ -271,411 +284,444 @@ export default function App() {
     loadRealSanta();
   }, [loadRealSanta]);
 
-  const buildParticles = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !imageObj) return;
+  // Sve postavke idu kroz ref: promjena boje ili efekta više ne restartuje animaciju
+  const cfg = useRef({});
+  useEffect(() => {
+    cfg.current = {
+      renderMode, customCharset, colorTheme, glowEnabled, stepSize, contrast, brightness,
+      threshold, animMode, wavePulse, glitchShimmer, mousePhysics, speedMultiplier,
+      focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj
+    };
+  });
 
+  const getCharset = () => {
+    const c = cfg.current;
+    return Array.from(c.renderMode === 'ascii' ? c.customCharset : CHARSETS[c.renderMode] || CHARSETS.matrix);
+  };
+
+  // Pretvara sliku ili video kadar u čestice
+  const buildParticles = useCallback((source) => {
+    const canvas = canvasRef.current;
+    const c = cfg.current;
+    const src = source || c.imageObj;
+    if (!canvas || !src) return;
+
+    const isVideo = Boolean(src.videoWidth);
+    const srcW = src.videoWidth || src.width;
+    const srcH = src.videoHeight || src.height;
     const viewW = canvas.clientWidth || window.innerWidth;
     const viewH = canvas.clientHeight || window.innerHeight;
     const pad = viewW < 640 ? 0.94 : 0.88;
-    const scale = Math.min((viewW * pad) / imageObj.width, (viewH * pad) / imageObj.height);
-    const drawW = Math.max(12, Math.floor(imageObj.width * scale));
-    const drawH = Math.max(12, Math.floor(imageObj.height * scale));
+    const scale = Math.min((viewW * pad) / srcW, (viewH * pad) / srcH);
+    const drawW = Math.max(12, Math.floor(srcW * scale));
+    const drawH = Math.max(12, Math.floor(srcH * scale));
     const offsetX = Math.floor((viewW - drawW) / 2);
     const offsetY = Math.floor((viewH - drawH) / 2);
-
     imgBoundsRef.current = { x: offsetX, y: offsetY, w: drawW, h: drawH };
 
-    const off = document.createElement('canvas');
+    const off = offscreenRef.current || (offscreenRef.current = document.createElement('canvas'));
     off.width = drawW;
     off.height = drawH;
-    const offCtx = off.getContext('2d');
-    offCtx.drawImage(imageObj, 0, 0, drawW, drawH);
+    const offCtx = off.getContext('2d', { willReadFrequently: true });
+    if (isVideo) {
+      offCtx.translate(drawW, 0); // selfie kao u ogledalu
+      offCtx.scale(-1, 1);
+    }
+    offCtx.drawImage(src, 0, 0, drawW, drawH);
 
     const data = offCtx.getImageData(0, 0, drawW, drawH).data;
+    const chars = getCharset();
+    const step = isVideo ? Math.max(5, c.stepSize * 2) : Math.max(1, c.stepSize);
     const list = [];
-    const activeCharset =
-      renderMode === 'ascii'
-        ? customCharset || CHARSETS.ascii
-        : CHARSETS[renderMode] || CHARSETS.matrix;
 
-    const effectiveStep = Math.max(1, stepSize);
-
-    for (let y = 0; y < drawH; y += effectiveStep) {
-      for (let x = 0; x < drawW; x += effectiveStep) {
+    for (let y = 0; y < drawH; y += step) {
+      for (let x = 0; x < drawW; x += step) {
         const i = (y * drawW + x) * 4;
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-
-        let rawLum = 0.299 * r + 0.587 * g + 0.114 * b + brightness;
-        let lum = (rawLum - 128) * contrast + 128;
+        if (data[i + 3] < 40) continue;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b + c.brightness - 128) * c.contrast + 128;
         lum = Math.max(0, Math.min(255, lum));
+        if (lum <= c.threshold) continue;
 
-        if (lum > threshold) {
-          const normLum = lum / 255;
+        const normLum = lum / 255;
+        const charIdx = Math.min(chars.length - 1, Math.floor(normLum * chars.length));
+        const angle = Math.random() * Math.PI * 2;
+        const dist = Math.max(viewW, viewH) * (0.45 + Math.random() * 0.65);
+        const expAngle = Math.atan2(offsetY + y - viewH / 2, offsetX + x - viewW / 2);
+        const expDist = 180 + Math.random() * 480;
 
-          const angle = Math.random() * Math.PI * 2;
-          const dist = Math.max(viewW, viewH) * (0.45 + Math.random() * 0.65);
-          const chaosX = viewW / 2 + Math.cos(angle) * dist;
-          const chaosY = viewH / 2 + Math.sin(angle) * dist;
-          const rainY = -Math.random() * viewH * 0.9 - 40;
-
-          const expAngle = Math.atan2(offsetY + y - viewH / 2, offsetX + x - viewW / 2);
-          const expDist = 180 + Math.random() * 480;
-
-          const charIdx = Math.min(
-            activeCharset.length - 1,
-            Math.floor(normLum * activeCharset.length)
-          );
-
-          list.push({
-            tx: offsetX + x,
-            ty: offsetY + y,
-            sx: animMode === 'rain' ? offsetX + x : chaosX,
-            sy: animMode === 'rain' ? rainY : chaosY,
-            ex: Math.cos(expAngle) * expDist,
-            ey: Math.sin(expAngle) * expDist,
-            rx: 0,
-            ry: 0,
-            lum,
-            normLum,
-            radius: Math.max(0.32, effectiveStep * 0.42 * (0.4 + normLum * 0.72)),
-            char: activeCharset[charIdx],
-            charIdx,
-            delay: Math.random() * 0.85,
-            phase: Math.random() * Math.PI * 2,
-            swirl: (Math.random() - 0.5) * 140
-          });
-        }
+        list.push({
+          tx: offsetX + x,
+          ty: offsetY + y,
+          sx: c.animMode === 'rain' ? offsetX + x : viewW / 2 + Math.cos(angle) * dist,
+          sy: c.animMode === 'rain' ? -Math.random() * viewH * 0.9 - 40 : viewH / 2 + Math.sin(angle) * dist,
+          ex: Math.cos(expAngle) * expDist,
+          ey: Math.sin(expAngle) * expDist,
+          rx: 0,
+          ry: 0,
+          // boje fotografije grupisane u 512 nijansi radi brzine
+          rgb: `rgb(${r | 31}, ${g | 31}, ${b | 31})`,
+          lum,
+          radius: Math.max(0.32, step * 0.42 * (0.4 + normLum * 0.72)),
+          size: step,
+          charIdx,
+          delay: Math.random() * 0.85,
+          phase: Math.random() * Math.PI * 2,
+          swirl: (Math.random() - 0.5) * 140
+        });
       }
     }
-
     particlesRef.current = list;
-  }, [imageObj, stepSize, contrast, brightness, threshold, renderMode, customCharset, animMode]);
+  }, []);
 
-  const getParticleColor = useCallback(
-    (lumValue) => {
-      const n = Math.max(0, Math.min(1, lumValue / 255));
-      switch (colorTheme) {
-        case 'matrix':
-          return n > 0.88
-            ? `rgb(${Math.round(180 * n)}, 255, ${Math.round(215 * n)})`
-            : `rgb(${Math.round(n * 20)}, ${Math.round(n * 255)}, ${Math.round(n * 102)})`;
-        case 'gold':
-          return n > 0.88
-            ? `rgb(255, ${Math.round(240 * n)}, ${Math.round(170 * n)})`
-            : `rgb(${Math.round(n * 255)}, ${Math.round(n * 200)}, ${Math.round(n * 30)})`;
-        case 'cyan':
-          return n > 0.88
-            ? `rgb(${Math.round(210 * n)}, 255, 255)`
-            : `rgb(${Math.round(n * 25)}, ${Math.round(n * 240)}, ${Math.round(n * 255)})`;
-        case 'crimson':
-          return n > 0.88
-            ? `rgb(255, ${Math.round(185 * n)}, ${Math.round(205 * n)})`
-            : `rgb(${Math.round(n * 255)}, ${Math.round(n * 42)}, ${Math.round(n * 95)})`;
-        case 'monochrome':
-        default: {
-          const c = Math.round(lumValue);
-          return `rgb(${c}, ${c}, ${c})`;
-        }
-      }
-    },
-    [colorTheme]
-  );
+  const getParticleColor = (lumValue, theme) => {
+    const n = Math.max(0, Math.min(1, lumValue / 255));
+    const hi = n > 0.88;
+    const v = (k) => Math.round(n * k);
+    switch (theme) {
+      case 'matrix':
+        return hi ? `rgb(${v(180)}, 255, ${v(215)})` : `rgb(${v(20)}, ${v(255)}, ${v(102)})`;
+      case 'gold':
+        return hi ? `rgb(255, ${v(240)}, ${v(170)})` : `rgb(${v(255)}, ${v(200)}, ${v(30)})`;
+      case 'cyan':
+        return hi ? `rgb(${v(210)}, 255, 255)` : `rgb(${v(25)}, ${v(240)}, ${v(255)})`;
+      case 'crimson':
+        return hi ? `rgb(255, ${v(185)}, ${v(205)})` : `rgb(${v(255)}, ${v(42)}, ${v(95)})`;
+      default:
+        return `rgb(${v(255)}, ${v(255)}, ${v(255)})`;
+    }
+  };
+
+  // Unaprijed iscrtani znakovi (sa sjajem): višestruko brže od fillText + shadowBlur
+  const getSprite = (color, char, size, dpr, glow) => {
+    const key = `${color}|${char}|${size}|${dpr}|${glow}`;
+    let sprite = spritesRef.current.get(key);
+    if (sprite) return sprite;
+    if (spritesRef.current.size > 6000) spritesRef.current.clear();
+    const box = Math.ceil(size * 3);
+    sprite = document.createElement('canvas');
+    sprite.width = sprite.height = Math.ceil(box * dpr);
+    const g = sprite.getContext('2d');
+    g.scale(dpr, dpr);
+    g.fillStyle = color;
+    g.font = `600 ${Math.max(1.4, size * 1.25)}px "JetBrains Mono", monospace`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    if (glow) {
+      g.shadowColor = color;
+      g.shadowBlur = size * 1.6 * dpr;
+    }
+    g.fillText(char, box / 2, box / 2);
+    sprite.box = box;
+    spritesRef.current.set(key, sprite);
+    return sprite;
+  };
+
+  const startSequence = useCallback((forceMode = null) => {
+    if (forceMode) {
+      cfg.current.cameraMode = forceMode;
+      setCameraMode(forceMode);
+    }
+    startTimeRef.current = 0;
+    setIsPlaying(true);
+  }, []);
 
   const triggerExplode = () => {
     explodeImpulseRef.current = 1.0;
     showToast(lang === 'bhs' ? 'Eksplozija čestica aktivirana!' : 'Explode & Reform triggered!');
   };
 
-  const startSequence = useCallback(
-    (forceMode = null) => {
-      if (!imageObj) return;
-      if (animRef.current) cancelAnimationFrame(animRef.current);
-      startTimeRef.current = 0;
+  // Jedna stalna petlja za iscrtavanje
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    let raf;
+    let last = 0;
+    let lastUi = 0;
+    let lastCam = 0;
 
-      const activeCameraMode = forceMode || cameraMode;
-      if (forceMode) setCameraMode(forceMode);
-      setIsPlaying(true);
+    const render = (now) => {
+      raf = requestAnimationFrame(render);
+      const c = cfg.current;
+      const video = videoRef.current;
+      const live = Boolean(video && video.videoWidth);
+      if (live && now - lastCam > 50) {
+        lastCam = now;
+        buildParticles(video);
+      }
+      if (!startTimeRef.current) startTimeRef.current = now;
+      const dt = last ? (now - last) / 1000 : 0.016;
+      last = now;
+      if (dt > 0) fpsRef.current = fpsRef.current * 0.9 + (1 / dt) * 0.1;
 
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-
-      const assembleDur = 3.0 / speedMultiplier;
-      const holdDur = 2.6;
-      const zoomDur = 13.0;
-      const fadeDur = 2.2;
+      const assembleDur = 3.0 / c.speedMultiplier;
+      const holdDur = 2.6, zoomDur = 13.0, fadeDur = 2.2;
       const totalDur = assembleDur + holdDur + zoomDur + fadeDur;
+      const elapsed = (now - startTimeRef.current) / 1000;
+      const tSec = Math.min(elapsed, totalDur);
+      const auto = c.cameraMode === 'auto' && !live;
 
-      const activeCharset =
-        renderMode === 'ascii'
-          ? customCharset || CHARSETS.ascii
-          : CHARSETS[renderMode] || CHARSETS.matrix;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const viewW = canvas.clientWidth;
+      const viewH = canvas.clientHeight;
+      if (canvas.width !== Math.floor(viewW * dpr) || canvas.height !== Math.floor(viewH * dpr)) {
+        canvas.width = Math.floor(viewW * dpr);
+        canvas.height = Math.floor(viewH * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, viewW, viewH);
 
-      const render = (now) => {
-        if (!startTimeRef.current) startTimeRef.current = now;
-        const dt = lastFrameTimeRef.current ? (now - lastFrameTimeRef.current) / 1000 : 0.016;
-        lastFrameTimeRef.current = now;
-        if (dt > 0) {
-          fpsRef.current = Math.round(fpsRef.current * 0.9 + (1 / dt) * 0.1);
-        }
+      const bhs = c.lang === 'bhs';
+      let zoom = live ? 1 : c.manualZoom;
+      let alpha = 1;
+      let phase = live ? (bhs ? 'Kamera uživo' : 'Live camera') : bhs ? 'Ručni mikro-pregled' : 'Manual Micro-View';
 
-        const elapsed = (now - startTimeRef.current) / 1000;
-        const tSec = Math.min(elapsed, totalDur);
-
-        const dpr = isRecording ? 1.5 : Math.min(window.devicePixelRatio || 2, 2.5);
-        const viewW = canvas.clientWidth || window.innerWidth;
-        const viewH = canvas.clientHeight || window.innerHeight;
-
-        if (
-          canvas.width !== Math.floor(viewW * dpr) ||
-          canvas.height !== Math.floor(viewH * dpr)
-        ) {
-          canvas.width = Math.floor(viewW * dpr);
-          canvas.height = Math.floor(viewH * dpr);
-        }
-
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.fillStyle = '#000000';
-        ctx.fillRect(0, 0, viewW, viewH);
-
-        let zoom = manualZoom;
-        let globalAlpha = 1.0;
-        let phaseLabel = lang === 'bhs' ? 'Ručni mikro-pregled' : 'Manual Micro-View';
-
-        if (activeCameraMode === 'auto') {
-          if (tSec < assembleDur) {
-            zoom = 1.0;
-            phaseLabel = lang === 'bhs' ? '1. Spajanje čestica' : '1. Assembling';
-          } else if (tSec < assembleDur + holdDur) {
-            zoom = 1.0;
-            phaseLabel = lang === 'bhs' ? '2. Ultra HD portret' : '2. Ultra HD Hold';
-          } else if (tSec < assembleDur + holdDur + zoomDur) {
-            const zp = (tSec - assembleDur - holdDur) / zoomDur;
-            const eased = easeInOutQuart(zp);
-            zoom = 1.0 + eased * (targetAutoZoom - 1.0);
-            phaseLabel = lang === 'bhs' ? '3. Ekstremni mikro-zum' : '3. Extreme Micro-Zoom';
-          } else {
-            zoom = targetAutoZoom;
-            globalAlpha = Math.max(0, 1 - (tSec - (totalDur - fadeDur)) / fadeDur);
-            phaseLabel = lang === 'bhs' ? '4. Zatamnjenje' : '4. Fade Out';
-          }
-        }
-
-        setTelemetry({
-          time: activeCameraMode === 'auto' ? tSec : elapsed % totalDur,
-          total: totalDur,
-          phase: phaseLabel,
-          currentZoom: zoom,
-          fps: fpsRef.current
-        });
-
-        if (explodeImpulseRef.current > 0.002) {
-          explodeImpulseRef.current *= 0.94;
+      if (auto) {
+        if (tSec < assembleDur) {
+          zoom = 1;
+          phase = bhs ? '1. Spajanje čestica' : '1. Assembling';
+        } else if (tSec < assembleDur + holdDur) {
+          zoom = 1;
+          phase = bhs ? '2. Ultra HD portret' : '2. Ultra HD Hold';
+        } else if (tSec < assembleDur + holdDur + zoomDur) {
+          const zp = (tSec - assembleDur - holdDur) / zoomDur;
+          zoom = 1 + easeInOutQuart(zp) * (c.targetAutoZoom - 1);
+          phase = bhs ? '3. Ekstremni mikro-zum' : '3. Extreme Micro-Zoom';
         } else {
-          explodeImpulseRef.current = 0;
+          zoom = c.targetAutoZoom;
+          alpha = Math.max(0, 1 - (tSec - (totalDur - fadeDur)) / fadeDur);
+          phase = bhs ? '4. Zatamnjenje' : '4. Fade Out';
         }
-        const expFactor = explodeImpulseRef.current;
+      }
+      zoomRef.current = zoom;
 
-        const driftX = activeCameraMode === 'auto' && zoom > 1.5 ? Math.sin(elapsed * 0.45) * 2.2 : 0;
-        const driftY = activeCameraMode === 'auto' && zoom > 1.5 ? Math.cos(elapsed * 0.35) * 1.6 : 0;
+      explodeImpulseRef.current = explodeImpulseRef.current > 0.002 ? explodeImpulseRef.current * 0.94 : 0;
+      const exp = explodeImpulseRef.current;
+      const drift = auto && zoom > 1.5 ? 1 : 0;
+      const bounds = imgBoundsRef.current;
+      // pri 1x slika je centrirana, a fokus se postepeno preuzima sa zumom
+      const k = 1 - 1 / zoom;
+      const focusX = viewW / 2 + (bounds.x + bounds.w * c.focusNorm.x - viewW / 2) * Math.min(1, k * 1.4);
+      const focusY = viewH / 2 + (bounds.y + bounds.h * c.focusNorm.y - viewH / 2) * Math.min(1, k * 1.4);
+      viewRef.current = { focusX, focusY, zoom };
 
-        const bounds = imgBoundsRef.current;
-        const focusX = bounds.x + bounds.w * focusNorm.x;
-        const focusY = bounds.y + bounds.h * focusNorm.y;
+      ctx.save();
+      ctx.translate(viewW / 2 + drift * Math.sin(elapsed * 0.45) * 2.2, viewH / 2 + drift * Math.cos(elapsed * 0.35) * 1.6);
+      ctx.scale(zoom, zoom);
+      ctx.translate(-focusX, -focusY);
+      ctx.globalAlpha = alpha;
 
-        ctx.save();
-        ctx.translate(viewW / 2 + driftX, viewH / 2 + driftY);
-        ctx.scale(zoom, zoom);
-        ctx.translate(-focusX, -focusY);
-        ctx.globalAlpha = globalAlpha;
+      const chars = getCharset();
+      const stipple = c.renderMode === 'stipple';
+      const sharp = zoom > 2.5; // izbliza crtamo vektorski da znakovi ostanu oštri
+      const original = c.colorTheme === 'original';
+      let fontSize = 0;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const halfW = viewW / 2 / zoom + 40;
+      const halfH = viewH / 2 / zoom + 40;
+      const mouse = mouseRef.current;
+      const mx = (mouse.x - viewW / 2) / zoom + focusX;
+      const my = (mouse.y - viewH / 2) / zoom + focusY;
+      const rad = 85 / zoom;
+      const wavePosY = bounds.y + ((now / 1000 * 140) % (bounds.h + 160)) - 80;
 
-        if (renderMode !== 'stipple') {
-          const sharpFontSize = Math.max(1.4, stepSize * 1.25);
-          ctx.font = `600 ${sharpFontSize}px "JetBrains Mono", monospace`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-        }
+      const list = particlesRef.current;
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        let x = p.tx, y = p.ty, lum = p.lum, idx = p.charIdx;
 
-        const themeObj = COLOR_THEMES[colorTheme] || COLOR_THEMES.gold;
-        if (glowEnabled) {
-          ctx.shadowColor = themeObj.glow;
-          ctx.shadowBlur = Math.max(1.2, Math.min(8, 10 / Math.sqrt(zoom)));
-        } else {
-          ctx.shadowBlur = 0;
-        }
-
-        const list = particlesRef.current;
-        const mouse = mouseRef.current;
-        const wavePosY = bounds.y + ((elapsed * 140) % (bounds.h + 160)) - 80;
-
-        for (let i = 0; i < list.length; i++) {
-          const p = list[i];
-          let x = p.tx;
-          let y = p.ty;
-          let lum = p.lum;
-          let drawChar = p.char;
-
-          if (activeCameraMode === 'auto' && tSec < assembleDur) {
-            const localT = Math.max(
-              0,
-              Math.min(1, (tSec - p.delay / speedMultiplier) / (assembleDur - p.delay / speedMultiplier))
-            );
-            const e = easeOutCubic(localT);
-            if (animMode === 'vortex') {
-              const wave = Math.sin(localT * Math.PI) * p.swirl;
-              x = p.sx + (p.tx - p.sx) * e + wave * (1 - e);
-              y = p.sy + (p.ty - p.sy) * e + Math.cos(localT * Math.PI) * p.swirl * 0.4 * (1 - e);
-            } else {
-              x = p.tx;
-              y = p.sy + (p.ty - p.sy) * e;
-            }
-          }
-
-          if (wavePulse) {
-            const distToWave = Math.abs(p.ty - wavePosY);
-            if (distToWave < 55) {
-              const boost = (1 - distToWave / 55) * 88;
-              lum = Math.min(255, lum + boost);
-            }
-          }
-
-          if (glitchShimmer && renderMode !== 'stipple') {
-            if (Math.sin(elapsed * 7.5 + p.phase * 10) > 0.96) {
-              const glitchIdx = (p.charIdx + Math.floor(elapsed * 12)) % activeCharset.length;
-              drawChar = activeCharset[glitchIdx];
-              x += (Math.random() - 0.5) * stepSize * 0.9;
-              lum = Math.min(255, lum + 50);
-            }
-          }
-
-          if (expFactor > 0) {
-            x += p.ex * expFactor;
-            y += p.ey * expFactor;
-          }
-
-          if (mousePhysics !== 'off' && mouse.active && zoom < 4.0) {
-            const worldMouseX = (mouse.x - viewW / 2) / zoom + focusX;
-            const worldMouseY = (mouse.y - viewH / 2) / zoom + focusY;
-            const dx = x + p.rx - worldMouseX;
-            const dy = y + p.ry - worldMouseY;
-            const distSq = dx * dx + dy * dy;
-            const rad = 85 / zoom;
-            if (distSq < rad * rad && distSq > 0.1) {
-              const dist = Math.sqrt(distSq);
-              const dir = mousePhysics === 'repel' ? 1 : -1;
-              const force = ((rad - dist) / rad) * 26 * dir;
-              p.rx += (dx / dist) * force * 0.28;
-              p.ry += (dy / dist) * force * 0.28;
-            }
-          }
-
-          p.rx *= 0.87;
-          p.ry *= 0.87;
-
-          ctx.fillStyle = getParticleColor(lum);
-
-          if (renderMode === 'stipple') {
-            ctx.beginPath();
-            ctx.arc(x + p.rx, y + p.ry, p.radius, 0, Math.PI * 2);
-            ctx.fill();
+        if (auto && tSec < assembleDur) {
+          const d = p.delay / c.speedMultiplier;
+          const lt = Math.max(0, Math.min(1, (tSec - d) / (assembleDur - d)));
+          const e = easeOutCubic(lt);
+          if (c.animMode === 'vortex') {
+            x = p.sx + (p.tx - p.sx) * e + Math.sin(lt * Math.PI) * p.swirl * (1 - e);
+            y = p.sy + (p.ty - p.sy) * e + Math.cos(lt * Math.PI) * p.swirl * 0.4 * (1 - e);
           } else {
-            ctx.fillText(drawChar, x + p.rx, y + p.ry);
+            y = p.sy + (p.ty - p.sy) * e;
           }
         }
+        if (exp > 0) {
+          x += p.ex * exp;
+          y += p.ey * exp;
+        }
+        if (c.mousePhysics !== 'off' && mouse.active && zoom < 4) {
+          const dx = x + p.rx - mx, dy = y + p.ry - my;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < rad * rad && distSq > 0.1) {
+            const dist = Math.sqrt(distSq);
+            const force = ((rad - dist) / rad) * 26 * (c.mousePhysics === 'repel' ? 1 : -1) * 0.28;
+            p.rx += (dx / dist) * force;
+            p.ry += (dy / dist) * force;
+          }
+        }
+        p.rx *= 0.87;
+        p.ry *= 0.87;
+        x += p.rx;
+        y += p.ry;
+        if (Math.abs(x - focusX) > halfW || Math.abs(y - focusY) > halfH) continue;
 
-        ctx.restore();
+        if (c.wavePulse) {
+          const dw = Math.abs(p.ty - wavePosY);
+          if (dw < 55) lum = Math.min(255, lum + (1 - dw / 55) * 88);
+        }
+        if (c.glitchShimmer && !stipple && Math.sin((now / 1000) * 7.5 + p.phase * 10) > 0.96) {
+          idx = (idx + Math.floor((now / 1000) * 12)) % chars.length;
+          x += (Math.random() - 0.5) * p.size * 0.9;
+          lum = Math.min(255, lum + 50);
+        }
 
-        if (macroHud) {
-          ctx.save();
-          ctx.strokeStyle =
-            colorTheme === 'gold'
-              ? 'rgba(255, 215, 0, 0.38)'
-              : colorTheme === 'matrix'
-              ? 'rgba(0, 255, 102, 0.38)'
-              : 'rgba(255, 255, 255, 0.28)';
-          ctx.lineWidth = 1;
-          const cx = viewW / 2;
-          const cy = viewH / 2;
-          const r = 20;
+        // 32 nivoa svjetline
+        const color = original ? p.rgb : getParticleColor(Math.min(255, (lum | 7) + 1), c.colorTheme);
+        if (stipple) {
+          ctx.fillStyle = color;
           ctx.beginPath();
-          ctx.arc(cx, cy, r, 0, Math.PI * 2);
-          ctx.moveTo(cx - r - 14, cy);
-          ctx.lineTo(cx - r + 4, cy);
-          ctx.moveTo(cx + r - 4, cy);
-          ctx.lineTo(cx + r + 14, cy);
-          ctx.moveTo(cx, cy - r - 14);
-          ctx.lineTo(cx, cy - r + 4);
-          ctx.moveTo(cx, cy + r - 4);
-          ctx.lineTo(cx, cy + r + 14);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        if (activeCameraMode === 'auto' && elapsed >= totalDur) {
-          setIsPlaying(false);
-          if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-            mediaRecorderRef.current.stop();
+          ctx.arc(x, y, p.radius, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (sharp) {
+          if (fontSize !== p.size) {
+            fontSize = p.size;
+            ctx.font = `600 ${Math.max(1.4, p.size * 1.25)}px "JetBrains Mono", monospace`;
           }
+          ctx.fillStyle = color;
+          ctx.fillText(chars[idx % chars.length], x, y);
         } else {
-          animRef.current = requestAnimationFrame(render);
+          const s = getSprite(color, chars[idx % chars.length], p.size, dpr, c.glowEnabled);
+          ctx.drawImage(s, x - s.box / 2, y - s.box / 2, s.box, s.box);
         }
-      };
+      }
+      ctx.restore();
 
-      animRef.current = requestAnimationFrame(render);
-    },
-    [
-      imageObj,
-      cameraMode,
-      manualZoom,
-      targetAutoZoom,
-      speedMultiplier,
-      focusNorm,
-      renderMode,
-      customCharset,
-      stepSize,
-      colorTheme,
-      glowEnabled,
-      animMode,
-      wavePulse,
-      glitchShimmer,
-      mousePhysics,
-      macroHud,
-      lang,
-      isRecording,
-      getParticleColor
-    ]
-  );
+      if (c.macroHud && !live) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+        ctx.lineWidth = 1;
+        const cx = viewW / 2, cy = viewH / 2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 20, 0, Math.PI * 2);
+        [[-1, 0], [1, 0], [0, -1], [0, 1]].forEach(([ux, uy]) => {
+          ctx.moveTo(cx + ux * 16, cy + uy * 16);
+          ctx.lineTo(cx + ux * 34, cy + uy * 34);
+        });
+        ctx.stroke();
+      }
+
+      if (now - lastUi > 120) {
+        lastUi = now;
+        setTelemetry({
+          time: auto ? tSec : elapsed % totalDur,
+          total: totalDur,
+          phase,
+          currentZoom: zoom,
+          fps: Math.round(fpsRef.current),
+          points: list.length
+        });
+      }
+
+      // Nakon zatamnjenja se portret ponovo pojavljuje (ne ostaje crn ekran)
+      if (auto && elapsed >= totalDur) {
+        if (mediaRecorderRef.current?.state === 'recording') mediaRecorderRef.current.stop();
+        cfg.current.cameraMode = 'manual';
+        setCameraMode('manual');
+        setManualZoom(1);
+        cfg.current.manualZoom = 1;
+        setIsPlaying(false);
+      }
+    };
+    raf = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(raf);
+  }, [buildParticles]);
 
   useEffect(() => {
     if (!imageObj) return;
-    buildParticles();
-    startSequence();
-    return () => {
-      if (animRef.current) cancelAnimationFrame(animRef.current);
-    };
-  }, [
-    imageObj,
-    stepSize,
-    contrast,
-    brightness,
-    threshold,
-    renderMode,
-    customCharset,
-    animMode,
-    buildParticles,
-    startSequence
-  ]);
+    cfg.current.imageObj = imageObj;
+    startSequence('auto');
+  }, [imageObj, animMode, startSequence]);
 
   useEffect(() => {
-    const onResize = () => {
-      if (imageObj) buildParticles();
+    if (!cameraOn) buildParticles();
+  }, [imageObj, stepSize, contrast, brightness, threshold, renderMode, animMode, cameraOn, buildParticles]);
+
+  // Prilagodi sliku kad se promijeni veličina (prozor, panel, rotacija mobitela)
+  useEffect(() => {
+    const observer = new ResizeObserver(() => {
+      if (!videoRef.current) buildParticles();
+    });
+    observer.observe(canvasRef.current);
+    return () => observer.disconnect();
+  }, [buildParticles]);
+
+  // Kamera uživo
+  const stopCamera = useCallback(() => {
+    videoRef.current?.srcObject?.getTracks().forEach((tr) => tr.stop());
+    videoRef.current = null;
+    setCameraOn(false);
+  }, []);
+  useEffect(() => stopCamera, [stopCamera]);
+
+  const toggleCamera = async () => {
+    if (cameraOn) return stopCamera();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = stream;
+      await video.play();
+      videoRef.current = video;
+      setCameraOn(true);
+      if (window.innerWidth < 768) setPanelOpen(false);
+    } catch {
+      showToast(lang === 'bhs' ? 'Kamera nije dostupna ili pristup nije dozvoljen.' : 'Camera unavailable or blocked.');
+    }
+  };
+
+  // Vaš tekst sastavljen od čestica
+  const showText = (e) => {
+    e.preventDefault();
+    const lines = userText.split('|').map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return;
+    stopCamera();
+    const c = document.createElement('canvas');
+    const g = c.getContext('2d');
+    const font = '900 150px Arial, sans-serif';
+    g.font = font;
+    c.width = Math.ceil(Math.max(...lines.map((l) => g.measureText(l).width))) + 80;
+    c.height = lines.length * 180 + 60;
+    g.font = font;
+    g.fillStyle = '#fff';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    lines.forEach((l, i) => g.fillText(l, c.width / 2, 120 + i * 180));
+    const img = new Image();
+    img.onload = () => {
+      setImageObj(img);
+      setActivePreset('text');
+      setColorTheme('gold');
+      setFocusNorm({ x: 0.5, y: 0.5 });
+      if (window.innerWidth < 768) setPanelOpen(false);
     };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [imageObj, buildParticles]);
+    img.src = c.toDataURL();
+  };
+
+  // Zum točkićem miša i s dva prsta
+  const zoomTo = useCallback((z) => {
+    const next = Math.max(1, Math.min(20, z));
+    cfg.current.manualZoom = next;
+    cfg.current.cameraMode = 'manual';
+    setManualZoom(next);
+    setCameraMode('manual');
+  }, []);
+  useEffect(() => {
+    const el = canvasRef.current;
+    const onWheel = (e) => {
+      e.preventDefault();
+      zoomTo(zoomRef.current * Math.exp(-e.deltaY * 0.0015));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [zoomTo]);
 
   const loadImageFile = (file) => {
     if (!file || !file.type.startsWith('image/')) {
@@ -684,6 +730,7 @@ export default function App() {
       );
       return;
     }
+    stopCamera();
     const reader = new FileReader();
     reader.onload = (ev) => {
       const img = new Image();
@@ -707,14 +754,9 @@ export default function App() {
     const rect = canvas.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
     const clickY = e.clientY - rect.top;
-    const viewW = canvas.clientWidth;
-    const viewH = canvas.clientHeight;
-    const currentZ = telemetry.currentZoom || 1.0;
-    const focusX = bounds.x + bounds.w * focusNorm.x;
-    const focusY = bounds.y + bounds.h * focusNorm.y;
-
-    const worldX = (clickX - viewW / 2) / currentZ + focusX;
-    const worldY = (clickY - viewH / 2) / currentZ + focusY;
+    const view = viewRef.current;
+    const worldX = (clickX - canvas.clientWidth / 2) / view.zoom + view.focusX;
+    const worldY = (clickY - canvas.clientHeight / 2) / view.zoom + view.focusY;
 
     const nx = (worldX - bounds.x) / bounds.w;
     const ny = (worldY - bounds.y) / bounds.h;
@@ -1043,12 +1085,21 @@ export default function App() {
           const rect = canvasRef.current?.getBoundingClientRect();
           const touch = e.touches?.[0];
           if (!rect || !touch) return;
+          if (e.touches.length === 2) {
+            const other = e.touches[1];
+            const dist = Math.hypot(touch.clientX - other.clientX, touch.clientY - other.clientY);
+            if (pinchRef.current) zoomTo(zoomRef.current * (dist / pinchRef.current));
+            pinchRef.current = dist;
+            mouseRef.current.active = false;
+            return;
+          }
           mouseRef.current = { x: touch.clientX - rect.left, y: touch.clientY - rect.top, active: true };
         }}
         onTouchEnd={() => {
+          pinchRef.current = 0;
           mouseRef.current.active = false;
         }}
-        className="w-full h-full block cursor-crosshair pt-12 sm:pt-14 touch-none"
+        className={`h-full block cursor-crosshair pt-12 sm:pt-14 touch-none ${panelOpen ? 'w-full sm:w-[calc(100%-20rem)]' : 'w-full'}`}
       />
 
       {/* Bottom Macro Telemetry HUD */}
@@ -1087,7 +1138,7 @@ export default function App() {
               <span>
                 XY: {Math.round(focusNorm.x * 100)}%, {Math.round(focusNorm.y * 100)}%
               </span>
-              <span>{particlesRef.current.length.toLocaleString()} PTS</span>
+              <span>{telemetry.points.toLocaleString()} PTS</span>
               <span>{telemetry.fps} FPS</span>
             </div>
           )}
@@ -1137,7 +1188,10 @@ export default function App() {
               <ImageIcon className="w-3.5 h-3.5 text-zinc-400" /> {t.demoPresets}
             </span>
             <button
-              onClick={loadRealSanta}
+              onClick={() => {
+                stopCamera();
+                loadRealSanta();
+              }}
               className={`w-full flex items-center justify-center gap-1.5 py-2.5 rounded-lg border text-[11px] font-semibold transition ${
                 activePreset === 'santa'
                   ? 'bg-amber-500/20 border-amber-400 text-amber-300'
@@ -1162,6 +1216,30 @@ export default function App() {
                 }}
               />
             </label>
+
+            <button
+              onClick={toggleCamera}
+              className={`w-full flex items-center justify-center gap-1.5 py-2.5 rounded-lg border text-[11px] font-semibold transition ${
+                cameraOn ? 'bg-red-600/25 border-red-400 text-red-200' : 'bg-zinc-900/70 border-white/10 text-zinc-200'
+              }`}
+            >
+              <Video className="w-3.5 h-3.5" />
+              {cameraOn ? (lang === 'bhs' ? 'Ugasi kameru' : 'Stop camera') : lang === 'bhs' ? 'Kamera uživo' : 'Live camera'}
+            </button>
+
+            <form onSubmit={showText} className="flex gap-1.5">
+              <input
+                value={userText}
+                onChange={(e) => setUserText(e.target.value)}
+                maxLength={60}
+                aria-label={lang === 'bhs' ? 'Vaš tekst' : 'Your text'}
+                className="min-w-0 flex-1 px-2.5 py-2 rounded-lg bg-zinc-900 border border-white/15 text-base sm:text-xs text-white"
+              />
+              <button type="submit" className="px-3 rounded-lg bg-amber-400 text-black font-semibold">
+                {lang === 'bhs' ? 'Ispiši' : 'Show'}
+              </button>
+            </form>
+            <p className="text-[10px] text-zinc-500">{lang === 'bhs' ? 'Znak | prelazi u novi red.' : 'Use | for a new line.'}</p>
           </section>
 
           {/* 2. Animations & FX */}
@@ -1424,14 +1502,14 @@ export default function App() {
         <div className="p-4 border-t border-white/10 grid grid-cols-2 gap-2">
           <button
             onClick={() => startSequence('auto')}
-            className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-white text-black font-semibold hover:bg-zinc-200 transition active:scale-95"
+            className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition active:scale-95"
           >
             <RotateCcw className="w-3.5 h-3.5" /> {t.replay}
           </button>
           <button
             onClick={toggleRecording}
             translate="no"
-            className={`notranslate flex items-center justify-center gap-1.5 py-2.5 rounded-xl font-semibold transition active:scale-95 ${
+            className={`notranslate flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-semibold transition active:scale-95 ${
               isRecording
                 ? 'bg-red-600 text-white hover:bg-red-500'
                 : 'bg-zinc-900 text-white border border-white/15 hover:bg-zinc-800'
