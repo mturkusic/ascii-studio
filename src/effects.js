@@ -10,12 +10,12 @@ export function createEffects() {
   let sparks = [];
   let wait = 0;
 
-  return function draw(ctx, w, h, dt, fireworks) {
+  return function draw(ctx, w, h, dt, fireworks, burst = 0, snow = true) {
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#dbeafe';
-    for (const f of flakes) {
+    for (const f of snow ? flakes : []) {
       f.y = (f.y + f.speed * dt) % 1;
       ctx.globalAlpha = 0.15 + f.size / 40;
       ctx.font = `${f.size}px monospace`;
@@ -23,8 +23,12 @@ export function createEffects() {
     }
 
     wait -= dt;
+    let shots = burst;
     if (fireworks && wait <= 0) {
       wait = 0.35 + Math.random() * 0.5;
+      shots += 1;
+    }
+    while (shots-- > 0) {
       const x = w * (0.1 + Math.random() * 0.8);
       const y = h * (0.12 + Math.random() * 0.45);
       const hue = Math.floor(Math.random() * 360);

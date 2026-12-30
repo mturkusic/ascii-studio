@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import Intro from './Intro.jsx';
 import { createEffects, textCanvas, countdownLabel, NEW_YEAR } from './effects.js';
+import { createMotion, createClapDetector, exportLarge } from './play.js';
 
 // Color Themes (Luxury Gold is default for Santa)
 const COLOR_THEMES = {
@@ -111,6 +112,12 @@ export default function App() {
   const lastSourceRef = useRef(null);
   const [countdown, setCountdown] = useState(false);
   const [festive, setFestive] = useState(true);
+  const motionRef = useRef(null);
+  const clapRef = useRef(null);
+  const shotTimerRef = useRef(null);
+  const [soundOn, setSoundOn] = useState(false);
+  const [shot, setShot] = useState(0);
+  const [exporting, setExporting] = useState(false);
   const [userText, setUserText] = useState('SRETNA|NOVA|2027!');
 
   // Image & Preset State
@@ -302,7 +309,7 @@ export default function App() {
       renderMode, customCharset, colorTheme, glowEnabled, stepSize, contrast, brightness,
       threshold, animMode, wavePulse, glitchShimmer, mousePhysics, speedMultiplier,
       focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj, presenting, countdown, festive,
-      isText: activePreset === 'text'
+      isText: activePreset === 'text', isSelfie: activePreset === 'selfie'
     };
   });
 
@@ -343,7 +350,8 @@ export default function App() {
 
     const data = offCtx.getImageData(0, 0, drawW, drawH).data;
     const chars = getCharset();
-    const step = isVideo ? Math.max(5, c.stepSize * 2) : Math.max(coarse ? 4 : 1, c.stepSize);
+    // najviše oko 45.000 čestica, da svijetle fotografije ne uspore prikaz
+    const step = isVideo ? Math.max(5, c.stepSize * 2) : Math.max(coarse ? 4 : 1, c.stepSize, Math.ceil(Math.sqrt((drawW * drawH) / 45000)));
     const list = [];
 
     for (let y = 0; y < drawH; y += step) {
@@ -465,6 +473,7 @@ export default function App() {
     let lastCam = 0;
     let lastTune = 0;
     const drawEffects = createEffects();
+    motionRef.current = createMotion();
 
     const render = (now) => {
       raf = requestAnimationFrame(render);
@@ -474,6 +483,7 @@ export default function App() {
       if (camera && now - lastCam > 50) {
         lastCam = now;
         buildParticles(video);
+        motionRef.current.update(video);
       }
       const remaining = NEW_YEAR - Date.now();
       if (c.countdown) {
@@ -539,9 +549,10 @@ export default function App() {
           phase = bhs ? '4. Zatamnjenje' : '4. Fade Out';
         }
       }
-      if (auto && c.isText) {
+      if (auto && (c.isText || c.isSelfie)) {
         zoom = 1;
-        if (tSec >= assembleDur) phase = bhs ? 'Čestitka' : 'Greeting';
+        alpha = 1;
+        if (tSec >= assembleDur) phase = c.isText ? (bhs ? 'Čestitka' : 'Greeting') : bhs ? 'Vaš portret' : 'Your portrait';
       }
       zoomRef.current = zoom;
 
@@ -555,7 +566,11 @@ export default function App() {
       const focusY = viewH / 2 + (bounds.y + bounds.h * c.focusNorm.y - viewH / 2) * Math.min(1, k * 1.4);
       viewRef.current = { focusX, focusY, zoom };
 
-      if (c.festive) drawEffects(ctx, viewW, viewH, Math.min(dt, 0.05), c.isText && !c.countdown);
+      const clap = clapRef.current?.check(now) || 0;
+      if (clap) explodeImpulseRef.current = clap;
+      if (c.festive || clapRef.current) {
+        drawEffects(ctx, viewW, viewH, Math.min(dt, 0.05), c.festive && c.isText && !c.countdown, clap ? Math.ceil(clap * 4) : 0, c.festive);
+      }
 
       ctx.save();
       ctx.translate(viewW / 2 + drift * Math.sin(elapsed * 0.45) * 2.2, viewH / 2 + drift * Math.cos(elapsed * 0.35) * 1.6);
@@ -601,6 +616,15 @@ export default function App() {
             y = p.sy + (p.ty - p.sy) * e + Math.cos(lt * Math.PI) * p.swirl * 0.4 * (1 - e);
           } else {
             y = p.sy + (p.ty - p.sy) * e;
+          }
+        }
+        if (camera) {
+          // pokret pred kamerom raspršuje čestice
+          const m = motionRef.current.at((p.tx - bounds.x) / bounds.w, (p.ty - bounds.y) / bounds.h);
+          if (m > 0.1) {
+            x += Math.cos(p.phase) * m * 42;
+            y += Math.sin(p.phase) * m * 42;
+            lum = Math.min(255, lum + m * 90);
           }
         }
         if (exp > 0) {
@@ -836,6 +860,91 @@ export default function App() {
   useEffect(() => {
     setCountdown(false);
   }, [imageObj, cameraOn]);
+
+  // Selfie: odbrojavanje 3, 2, 1 i portret od znakova
+  const cancelShot = () => {
+    clearTimeout(shotTimerRef.current);
+    setShot(0);
+  };
+  useEffect(() => () => clearTimeout(shotTimerRef.current), []);
+
+  const capture = () => {
+    const video = videoRef.current;
+    if (!video?.videoWidth) return;
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth;
+    c.height = video.videoHeight;
+    const g = c.getContext('2d');
+    g.translate(c.width, 0);
+    g.scale(-1, 1);
+    g.drawImage(video, 0, 0);
+    const img = new Image();
+    img.onload = () => {
+      stopCamera();
+      setImageObj(img);
+      setActivePreset('selfie');
+      setColorTheme('original');
+      setFocusNorm({ x: 0.5, y: 0.42 });
+    };
+    img.src = c.toDataURL('image/png');
+  };
+
+  const takeSelfie = async () => {
+    cancelShot();
+    if (!videoRef.current) await toggleCamera();
+    if (!videoRef.current) return;
+    setPanelOpen(false);
+    const tick = (n) => {
+      if (!videoRef.current) return setShot(0);
+      setShot(n);
+      if (n === 0) return capture();
+      shotTimerRef.current = setTimeout(() => tick(n - 1), 1000);
+    };
+    tick(3);
+  };
+
+  const download8K = async () => {
+    if (!imageObj || exporting) return;
+    setExporting(true);
+    await new Promise((r) => setTimeout(r, 50)); // da se poruka stigne prikazati
+    const chars = getCharset();
+    const now = new Date();
+    const date = `${now.getDate()}.${now.getMonth() + 1}.${now.getFullYear()}.`;
+    try {
+      const size = await exportLarge(imageObj, {
+        charset: renderMode === 'stipple' ? ['•'] : chars,
+        colorAt: (lum, r, g, b) => (colorTheme === 'original' ? `rgb(${r},${g},${b})` : getParticleColor(lum, colorTheme)),
+        caption: `ASCII Studio · ${date}`,
+        threshold,
+        contrast
+      });
+      showToast(
+        size
+          ? `${lang === 'bhs' ? 'Slika preuzeta' : 'Image saved'}: ${size}`
+          : lang === 'bhs' ? 'Uređaj ne može napraviti ovako veliku sliku.' : 'This device cannot create such a large image.'
+      );
+    } catch {
+      showToast(lang === 'bhs' ? 'Izvoz nije uspio.' : 'Export failed.');
+    }
+    setExporting(false);
+  };
+
+  // Pljesak pokreće eksploziju i vatromet
+  useEffect(() => () => clapRef.current?.stop(), []);
+  const toggleSound = async () => {
+    if (clapRef.current) {
+      clapRef.current.stop();
+      clapRef.current = null;
+      return setSoundOn(false);
+    }
+    try {
+      clapRef.current = await createClapDetector();
+      setSoundOn(true);
+      showToast(lang === 'bhs' ? 'Pljesnite!' : 'Clap!');
+    } catch {
+      showToast(lang === 'bhs' ? 'Mikrofon nije dostupan ili nije dozvoljen.' : 'Microphone unavailable or blocked.');
+    }
+  };
 
   // Zum točkićem miša i s dva prsta
   const zoomTo = useCallback((z) => {
@@ -1383,6 +1492,29 @@ export default function App() {
             <p className="text-[10px] text-zinc-500">{lang === 'bhs' ? 'Znak | prelazi u novi red.' : 'Use | for a new line.'}</p>
           </section>
 
+          <section className="space-y-2 pt-2 border-t border-white/10">
+            <button onClick={takeSelfie} className="w-full py-2.5 rounded-xl bg-amber-400 text-black font-bold hover:bg-amber-300">
+              📸 {lang === 'bhs' ? 'Moj ASCII portret' : 'My ASCII portrait'}
+            </button>
+            <button
+              onClick={download8K}
+              disabled={exporting}
+              className="w-full py-2.5 rounded-lg border border-amber-400/50 text-amber-300 font-semibold disabled:opacity-50"
+            >
+              {exporting ? (lang === 'bhs' ? 'Pravim sliku…' : 'Rendering…') : lang === 'bhs' ? 'Preuzmi 8K sliku' : 'Download 8K image'}
+            </button>
+            <button
+              onClick={toggleSound}
+              className="w-full flex justify-between px-3 py-2 rounded-lg border border-white/10 bg-zinc-900/60 text-zinc-200"
+            >
+              <span>👏 {lang === 'bhs' ? 'Pljesak pali vatromet' : 'Clap for fireworks'}</span>
+              <span className="text-[10px] font-mono">{soundOn ? 'ON' : 'OFF'}</span>
+            </button>
+            <p className="text-[10px] text-zinc-500">
+              {lang === 'bhs' ? 'Uz kameru mašite rukom i razbijajte čestice. Slika i zvuk ostaju na uređaju.' : 'With the camera on, wave to scatter particles. Video and audio stay on your device.'}
+            </p>
+          </section>
+
           {/* 2. Animations & FX */}
           <section className="space-y-2 pt-2 border-t border-white/10">
             <button
@@ -1754,6 +1886,22 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {shot > 0 && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center pointer-events-none text-[35vmin] font-black text-white drop-shadow-2xl">
+          {shot}
+        </div>
+      )}
+      {activePreset === 'selfie' && !presenting && !panelOpen && (
+        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 z-20 flex gap-2 whitespace-nowrap text-xs font-semibold">
+          <button onClick={download8K} disabled={exporting} className="px-4 py-2.5 rounded-xl bg-amber-400 text-black">
+            {exporting ? '…' : lang === 'bhs' ? 'Preuzmi 8K' : 'Download 8K'}
+          </button>
+          <button onClick={takeSelfie} className="px-4 py-2.5 rounded-xl bg-zinc-800 text-white">
+            {lang === 'bhs' ? 'Ponovo' : 'Retake'}
+          </button>
         </div>
       )}
 
