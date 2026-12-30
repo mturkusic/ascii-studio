@@ -27,6 +27,7 @@ import {
   Activity
 } from 'lucide-react';
 import Intro from './Intro.jsx';
+import { createEffects, textCanvas, countdownLabel, NEW_YEAR } from './effects.js';
 
 // Color Themes (Luxury Gold is default for Santa)
 const COLOR_THEMES = {
@@ -107,6 +108,9 @@ export default function App() {
   const [presenting, setPresenting] = useState(false);
   const actionsRef = useRef({});
   const qualityRef = useRef(1);
+  const lastSourceRef = useRef(null);
+  const [countdown, setCountdown] = useState(false);
+  const [festive, setFestive] = useState(true);
   const [userText, setUserText] = useState('SRETNA|NOVA|2027!');
 
   // Image & Preset State
@@ -297,7 +301,7 @@ export default function App() {
     cfg.current = {
       renderMode, customCharset, colorTheme, glowEnabled, stepSize, contrast, brightness,
       threshold, animMode, wavePulse, glitchShimmer, mousePhysics, speedMultiplier,
-      focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj, presenting,
+      focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj, presenting, countdown, festive,
       isText: activePreset === 'text'
     };
   });
@@ -308,7 +312,7 @@ export default function App() {
   };
 
   // Pretvara sliku ili video kadar u čestice
-  const buildParticles = useCallback((source) => {
+  const buildParticles = useCallback((source, coarse) => {
     const canvas = canvasRef.current;
     const c = cfg.current;
     const src = source || c.imageObj;
@@ -339,7 +343,7 @@ export default function App() {
 
     const data = offCtx.getImageData(0, 0, drawW, drawH).data;
     const chars = getCharset();
-    const step = isVideo ? Math.max(5, c.stepSize * 2) : Math.max(1, c.stepSize);
+    const step = isVideo ? Math.max(5, c.stepSize * 2) : Math.max(coarse ? 4 : 1, c.stepSize);
     const list = [];
 
     for (let y = 0; y < drawH; y += step) {
@@ -378,6 +382,18 @@ export default function App() {
           swirl: (Math.random() - 0.5) * 140
         });
       }
+    }
+    // nova slika ili tekst: čestice kreću iz prethodnog oblika (pretapanje)
+    const old = particlesRef.current;
+    if (!isVideo && !coarse && lastSourceRef.current !== src) {
+      if (lastSourceRef.current && old.length && c.animMode === 'vortex') {
+        list.forEach((p) => {
+          const from = old[Math.floor(Math.random() * old.length)];
+          p.sx = from.tx;
+          p.sy = from.ty;
+        });
+      }
+      lastSourceRef.current = src;
     }
     particlesRef.current = list;
   }, []);
@@ -448,16 +464,28 @@ export default function App() {
     let lastUi = 0;
     let lastCam = 0;
     let lastTune = 0;
+    const drawEffects = createEffects();
 
     const render = (now) => {
       raf = requestAnimationFrame(render);
       const c = cfg.current;
       const video = videoRef.current;
-      const live = Boolean(video && video.videoWidth);
-      if (live && now - lastCam > 50) {
+      const camera = Boolean(video && video.videoWidth);
+      if (camera && now - lastCam > 50) {
         lastCam = now;
         buildParticles(video);
       }
+      const remaining = NEW_YEAR - Date.now();
+      if (c.countdown) {
+        if (remaining <= 0) {
+          c.countdown = false;
+          actionsRef.current.celebrate();
+        } else if (now - lastCam > 250) {
+          lastCam = now;
+          buildParticles(textCanvas([countdownLabel(remaining)]), true);
+        }
+      }
+      const live = camera || c.countdown;
       if (!startTimeRef.current) startTimeRef.current = now;
       const dt = last ? (now - last) / 1000 : 0.016;
       last = now;
@@ -492,7 +520,7 @@ export default function App() {
       const bhs = c.lang === 'bhs';
       let zoom = live ? 1 : c.manualZoom;
       let alpha = 1;
-      let phase = live ? (bhs ? 'Kamera uživo' : 'Live camera') : bhs ? 'Ručni mikro-pregled' : 'Manual Micro-View';
+      let phase = c.countdown ? (bhs ? 'Do Nove godine' : 'Until New Year') : live ? (bhs ? 'Kamera uživo' : 'Live camera') : bhs ? 'Ručni mikro-pregled' : 'Manual Micro-View';
 
       if (auto) {
         if (tSec < assembleDur) {
@@ -511,7 +539,10 @@ export default function App() {
           phase = bhs ? '4. Zatamnjenje' : '4. Fade Out';
         }
       }
-      if (auto && c.isText) zoom = 1;
+      if (auto && c.isText) {
+        zoom = 1;
+        if (tSec >= assembleDur) phase = bhs ? 'Čestitka' : 'Greeting';
+      }
       zoomRef.current = zoom;
 
       explodeImpulseRef.current = explodeImpulseRef.current > 0.002 ? explodeImpulseRef.current * 0.94 : 0;
@@ -523,6 +554,8 @@ export default function App() {
       const focusX = viewW / 2 + (bounds.x + bounds.w * c.focusNorm.x - viewW / 2) * Math.min(1, k * 1.4);
       const focusY = viewH / 2 + (bounds.y + bounds.h * c.focusNorm.y - viewH / 2) * Math.min(1, k * 1.4);
       viewRef.current = { focusX, focusY, zoom };
+
+      if (c.festive) drawEffects(ctx, viewW, viewH, Math.min(dt, 0.05), c.isText && !c.countdown);
 
       ctx.save();
       ctx.translate(viewW / 2 + drift * Math.sin(elapsed * 0.45) * 2.2, viewH / 2 + drift * Math.cos(elapsed * 0.35) * 1.6);
@@ -667,8 +700,8 @@ export default function App() {
   }, [imageObj, animMode, startSequence]);
 
   useEffect(() => {
-    if (!cameraOn) buildParticles();
-  }, [imageObj, stepSize, contrast, brightness, threshold, renderMode, animMode, cameraOn, buildParticles]);
+    if (!cameraOn && !countdown) buildParticles();
+  }, [countdown, imageObj, stepSize, contrast, brightness, threshold, renderMode, animMode, cameraOn, buildParticles]);
 
   // Prilagodi sliku kad se promijeni veličina (prozor, panel, rotacija mobitela)
   useEffect(() => {
@@ -710,17 +743,7 @@ export default function App() {
     const lines = userText.split('|').map((l) => l.trim()).filter(Boolean);
     if (!lines.length) return;
     stopCamera();
-    const c = document.createElement('canvas');
-    const g = c.getContext('2d');
-    const font = '900 150px Arial, sans-serif';
-    g.font = font;
-    c.width = Math.ceil(Math.max(...lines.map((l) => g.measureText(l).width))) + 80;
-    c.height = lines.length * 180 + 60;
-    g.font = font;
-    g.fillStyle = '#fff';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    lines.forEach((l, i) => g.fillText(l, c.width / 2, 120 + i * 180));
+    const c = textCanvas(lines);
     const img = new Image();
     img.onload = () => {
       setImageObj(img);
@@ -734,7 +757,7 @@ export default function App() {
 
   // Prezentacijski mod: Djed Mraz, čestitka i kamera se sami smjenjuju
   useEffect(() => {
-    actionsRef.current = { loadRealSanta, showText, toggleCamera, stopCamera };
+    actionsRef.current = { loadRealSanta, showText, toggleCamera, stopCamera, celebrate };
   });
 
   useEffect(() => {
@@ -781,11 +804,38 @@ export default function App() {
   }, [presenting]);
 
   const startPresentation = () => {
+    setCountdown(false);
     setPanelOpen(false);
     setGuideOpen(false);
     stageRef.current?.requestFullscreen?.().catch(() => {});
     setPresenting(true);
   };
+
+  const celebrate = () => {
+    setCountdown(false);
+    setUserText('SRETNA|NOVA|2027!');
+    const img = new Image();
+    img.onload = () => {
+      setImageObj(img);
+      setActivePreset('text');
+      setFocusNorm({ x: 0.5, y: 0.5 });
+      explodeImpulseRef.current = 1;
+    };
+    img.src = textCanvas(['SRETNA', 'NOVA', '2027!']).toDataURL();
+  };
+
+  const toggleCountdown = () => {
+    if (countdown) return setCountdown(false);
+    if (Date.now() >= NEW_YEAR) return celebrate();
+    stopCamera();
+    setColorTheme('gold');
+    setCountdown(true);
+    if (window.innerWidth < 768) setPanelOpen(false);
+  };
+
+  useEffect(() => {
+    setCountdown(false);
+  }, [imageObj, cameraOn]);
 
   // Zum točkićem miša i s dva prsta
   const zoomTo = useCallback((z) => {
@@ -1335,6 +1385,21 @@ export default function App() {
 
           {/* 2. Animations & FX */}
           <section className="space-y-2 pt-2 border-t border-white/10">
+            <button
+              onClick={toggleCountdown}
+              className="w-full py-2.5 rounded-xl bg-amber-400 text-black font-bold hover:bg-amber-300"
+            >
+              {countdown
+                ? lang === 'bhs' ? 'Zaustavi odbrojavanje' : 'Stop countdown'
+                : lang === 'bhs' ? '🎆 Odbrojavanje do 2027.' : '🎆 Countdown to 2027'}
+            </button>
+            <button
+              onClick={() => setFestive((v) => !v)}
+              className="w-full flex justify-between px-3 py-2 rounded-lg border border-white/10 bg-zinc-900/60 text-zinc-200"
+            >
+              <span>❄ {lang === 'bhs' ? 'Snijeg i vatromet' : 'Snow & fireworks'}</span>
+              <span className="text-[10px] font-mono">{festive ? 'ON' : 'OFF'}</span>
+            </button>
             <span className="font-medium text-zinc-300 flex items-center gap-1.5">
               <Zap className="w-3.5 h-3.5 text-amber-400" /> {t.animations}
             </span>
