@@ -26,6 +26,7 @@ import {
   Bomb,
   Activity
 } from 'lucide-react';
+import Intro from './Intro.jsx';
 
 // Color Themes (Luxury Gold is default for Santa)
 const COLOR_THEMES = {
@@ -102,6 +103,10 @@ export default function App() {
   const viewRef = useRef({ focusX: 0, focusY: 0, zoom: 1 });
   const pinchRef = useRef(0);
   const [cameraOn, setCameraOn] = useState(false);
+  const [intro, setIntro] = useState(true);
+  const [presenting, setPresenting] = useState(false);
+  const actionsRef = useRef({});
+  const qualityRef = useRef(1);
   const [userText, setUserText] = useState('SRETNA|NOVA|2027!');
 
   // Image & Preset State
@@ -282,7 +287,9 @@ export default function App() {
 
   useEffect(() => {
     loadRealSanta();
-  }, [loadRealSanta]);
+    // samo pri prvom otvaranju
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Sve postavke idu kroz ref: promjena boje ili efekta više ne restartuje animaciju
   const cfg = useRef({});
@@ -290,7 +297,8 @@ export default function App() {
     cfg.current = {
       renderMode, customCharset, colorTheme, glowEnabled, stepSize, contrast, brightness,
       threshold, animMode, wavePulse, glitchShimmer, mousePhysics, speedMultiplier,
-      focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj
+      focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj, presenting,
+      isText: activePreset === 'text'
     };
   });
 
@@ -439,6 +447,7 @@ export default function App() {
     let last = 0;
     let lastUi = 0;
     let lastCam = 0;
+    let lastTune = 0;
 
     const render = (now) => {
       raf = requestAnimationFrame(render);
@@ -461,7 +470,15 @@ export default function App() {
       const tSec = Math.min(elapsed, totalDur);
       const auto = c.cameraMode === 'auto' && !live;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      // puna oštrina ekrana (do 3x); na slabijim uređajima se postepeno smanjuje
+      if (now - lastTune > 2000) {
+        if (lastTune && fpsRef.current < 24) qualityRef.current = Math.max(0.5, qualityRef.current - 0.15);
+        else if (fpsRef.current > 50) qualityRef.current = Math.min(1, qualityRef.current + 0.15);
+        lastTune = now;
+      }
+      const recording = mediaRecorderRef.current?.state === 'recording';
+      const fullDpr = Math.min(window.devicePixelRatio || 1, 3);
+      const dpr = recording ? Math.min(fullDpr, 2) : Math.max(1, fullDpr * qualityRef.current);
       const viewW = canvas.clientWidth;
       const viewH = canvas.clientHeight;
       if (canvas.width !== Math.floor(viewW * dpr) || canvas.height !== Math.floor(viewH * dpr)) {
@@ -494,6 +511,7 @@ export default function App() {
           phase = bhs ? '4. Zatamnjenje' : '4. Fade Out';
         }
       }
+      if (auto && c.isText) zoom = 1;
       zoomRef.current = zoom;
 
       explodeImpulseRef.current = explodeImpulseRef.current > 0.002 ? explodeImpulseRef.current * 0.94 : 0;
@@ -511,6 +529,15 @@ export default function App() {
       ctx.scale(zoom, zoom);
       ctx.translate(-focusX, -focusY);
       ctx.globalAlpha = alpha;
+
+      // pri zumu se ispod znakova postepeno otkriva originalna fotografija
+      const reveal = Math.max(0, Math.min(1, (zoom - 2) / 10)) * 0.55;
+      if (reveal > 0 && !live && c.imageObj) {
+        ctx.globalAlpha = alpha * reveal;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(c.imageObj, bounds.x, bounds.y, bounds.w, bounds.h);
+        ctx.globalAlpha = alpha;
+      }
 
       const chars = getCharset();
       const stipple = c.renderMode === 'stipple';
@@ -594,7 +621,7 @@ export default function App() {
       }
       ctx.restore();
 
-      if (c.macroHud && !live) {
+      if (c.macroHud && !live && !c.presenting) {
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
         ctx.lineWidth = 1;
         const cx = viewW / 2, cy = viewH / 2;
@@ -703,6 +730,61 @@ export default function App() {
       if (window.innerWidth < 768) setPanelOpen(false);
     };
     img.src = c.toDataURL();
+  };
+
+  // Prezentacijski mod: Djed Mraz, čestitka i kamera se sami smjenjuju
+  useEffect(() => {
+    actionsRef.current = { loadRealSanta, showText, toggleCamera, stopCamera };
+  });
+
+  useEffect(() => {
+    if (!presenting) return;
+    let timer;
+    let cancelled = false;
+    let index = 0;
+    const next = async () => {
+      const a = actionsRef.current;
+      a.stopCamera();
+      const slide = index++ % 3;
+      let seconds = 22;
+      if (slide === 0) a.loadRealSanta();
+      if (slide === 1) {
+        a.showText({ preventDefault() {} });
+        seconds = 12;
+      }
+      if (slide === 2) {
+        // kamera samo ako je već dozvoljena, da se na projektoru ne pojavi upit
+        const state = await navigator.permissions?.query({ name: 'camera' }).then((r) => r.state).catch(() => null);
+        if (cancelled) return;
+        if (state !== 'granted') return next();
+        await a.toggleCamera();
+        if (cancelled) return actionsRef.current.stopCamera();
+        seconds = 15;
+      }
+      timer = setTimeout(next, seconds * 1000);
+    };
+    next();
+
+    const exit = () => setPresenting(false);
+    const onKey = (e) => e.key === 'Escape' && exit();
+    const onFs = () => !document.fullscreenElement && exit();
+    window.addEventListener('keydown', onKey);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('fullscreenchange', onFs);
+      actionsRef.current.stopCamera();
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    };
+  }, [presenting]);
+
+  const startPresentation = () => {
+    setPanelOpen(false);
+    setGuideOpen(false);
+    stageRef.current?.requestFullscreen?.().catch(() => {});
+    setPresenting(true);
   };
 
   // Zum točkićem miša i s dva prsta
@@ -945,7 +1027,7 @@ export default function App() {
       }}
     >
       {/* Top Studio Bar (Prilagođen mobitelu i desktopu) */}
-      <header className="fixed top-0 left-0 right-0 z-30 h-12 sm:h-14 px-2.5 sm:px-4 flex items-center justify-between bg-[#0a0a0c]/85 backdrop-blur-xl border-b border-white/10">
+      <header hidden={presenting} style={presenting ? { display: 'none' } : undefined} className="fixed top-0 left-0 right-0 z-30 h-12 sm:h-14 px-2.5 sm:px-4 flex items-center justify-between bg-[#0a0a0c]/85 backdrop-blur-xl border-b border-white/10">
         <div className="flex items-center gap-2 min-w-0">
           <div
             className="w-7 h-7 sm:w-8 sm:h-8 shrink-0 rounded-lg border flex items-center justify-center"
@@ -978,6 +1060,14 @@ export default function App() {
           >
             <BookOpen className="w-3.5 h-3.5 text-amber-400" />
             <span className="hidden md:inline">{t.guideBtn}</span>
+          </button>
+
+          <button
+            onClick={startPresentation}
+            className="px-2 py-1.5 rounded-lg bg-zinc-900 border border-amber-400/50 text-amber-300 text-xs font-semibold hover:bg-zinc-800 transition"
+            title={lang === 'bhs' ? 'Prezentacija preko cijelog ekrana' : 'Full screen presentation'}
+          >
+            ▶<span className="hidden md:inline"> {lang === 'bhs' ? 'Prezentacija' : 'Present'}</span>
           </button>
 
           <button
@@ -1099,11 +1189,11 @@ export default function App() {
           pinchRef.current = 0;
           mouseRef.current.active = false;
         }}
-        className={`h-full block cursor-crosshair pt-12 sm:pt-14 touch-none ${panelOpen ? 'w-full sm:w-[calc(100%-20rem)]' : 'w-full'}`}
+        className={`h-full block cursor-crosshair touch-none ${presenting ? '' : 'pt-12 sm:pt-14'} ${panelOpen ? 'w-full sm:w-[calc(100%-20rem)]' : 'w-full'}`}
       />
 
       {/* Bottom Macro Telemetry HUD */}
-      <div className="fixed bottom-3 left-3 right-3 sm:bottom-4 sm:left-4 sm:right-auto sm:w-[400px] z-20 pointer-events-none">
+      <div style={presenting ? { display: 'none' } : undefined} className="fixed bottom-3 left-3 right-3 sm:bottom-4 sm:left-4 sm:right-auto sm:w-[400px] z-20 pointer-events-none">
         <div className="bg-[#0a0a0c]/85 backdrop-blur-xl border border-white/10 rounded-xl px-3 py-2 sm:px-3.5 sm:py-2.5 shadow-2xl">
           <div className="flex items-center justify-between text-[10px] sm:text-[11px] font-mono mb-1.5">
             <span className="flex items-center gap-1.5 text-zinc-100 truncate">
@@ -1156,6 +1246,7 @@ export default function App() {
 
       {/* Right Glassmorphic Studio Panel */}
       <aside
+        style={presenting ? { display: 'none' } : undefined}
         className={`fixed top-12 sm:top-14 right-0 bottom-0 z-30 w-full sm:w-80 bg-[#0a0a0c]/95 backdrop-blur-2xl border-l border-white/10 transition-transform duration-300 ease-out flex flex-col ${
           panelOpen ? 'translate-x-0' : 'translate-x-full'
         }`}
@@ -1601,8 +1692,28 @@ export default function App() {
         </div>
       )}
 
+      {presenting && (
+        <button
+          onClick={() => setPresenting(false)}
+          className="fixed top-3 right-3 z-40 px-3 py-1.5 rounded-lg bg-white/10 text-white text-xs opacity-40 hover:opacity-100"
+        >
+          ✕ {lang === 'bhs' ? 'Izlaz' : 'Exit'}
+        </button>
+      )}
+
+      {intro && (
+        <Intro
+          ready={Boolean(imageObj)}
+          lang={lang}
+          onDone={() => {
+            setIntro(false);
+            startSequence('auto');
+          }}
+        />
+      )}
+
       {/* Toast Notification */}
-      {toast && (
+      {toast && !presenting && (
         <div className="fixed bottom-16 sm:bottom-6 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 rounded-xl bg-zinc-900/95 border border-white/20 text-xs font-medium text-white shadow-2xl backdrop-blur-md whitespace-nowrap">
           <Check className="w-3.5 h-3.5 text-amber-400" />
           {toast}
