@@ -27,6 +27,7 @@ import {
   Activity
 } from 'lucide-react';
 import Intro from './Intro.jsx';
+import Universe from './Universe.jsx';
 import { createEffects, textCanvas, countdownLabel, NEW_YEAR } from './effects.js';
 import { createMotion, createClapDetector, exportLarge } from './play.js';
 
@@ -117,6 +118,7 @@ export default function App() {
   const shotTimerRef = useRef(null);
   const [soundOn, setSoundOn] = useState(false);
   const [shot, setShot] = useState(0);
+  const [universe, setUniverse] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [userText, setUserText] = useState('SRETNA|NOVA|2027!');
 
@@ -308,7 +310,7 @@ export default function App() {
     cfg.current = {
       renderMode, customCharset, colorTheme, glowEnabled, stepSize, contrast, brightness,
       threshold, animMode, wavePulse, glitchShimmer, mousePhysics, speedMultiplier,
-      focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj, presenting, countdown, festive,
+      focusNorm, manualZoom, cameraMode, targetAutoZoom, macroHud, lang, imageObj, presenting, universe, countdown, festive,
       isText: activePreset === 'text', isSelfie: activePreset === 'selfie'
     };
   });
@@ -478,6 +480,7 @@ export default function App() {
     const render = (now) => {
       raf = requestAnimationFrame(render);
       const c = cfg.current;
+      if (c.universe) return;
       const video = videoRef.current;
       const camera = Boolean(video && video.videoWidth);
       if (camera && now - lastCam > 50) {
@@ -1493,6 +1496,16 @@ export default function App() {
           </section>
 
           <section className="space-y-2 pt-2 border-t border-white/10">
+            <button
+              onClick={() => {
+                stopCamera();
+                setCountdown(false);
+                setUniverse(true);
+              }}
+              className="w-full py-3 rounded-xl bg-gradient-to-r from-fuchsia-600 to-amber-400 text-white font-bold"
+            >
+              🚀 {lang === 'bhs' ? 'ASCII Svemir (3D)' : 'ASCII Universe (3D)'}
+            </button>
             <button onClick={takeSelfie} className="w-full py-2.5 rounded-xl bg-amber-400 text-black font-bold hover:bg-amber-300">
               📸 {lang === 'bhs' ? 'Moj ASCII portret' : 'My ASCII portrait'}
             </button>
@@ -1888,6 +1901,20 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {!universe && !presenting && !panelOpen && (
+        <button
+          onClick={() => {
+            stopCamera();
+            setCountdown(false);
+            setUniverse(true);
+          }}
+          className="fixed right-3 bottom-28 sm:bottom-4 z-20 px-4 py-3 rounded-full bg-gradient-to-r from-fuchsia-600 to-amber-400 text-white text-sm font-bold shadow-2xl animate-pulse"
+        >
+          🚀 {lang === 'bhs' ? '3D Svemir' : '3D Universe'}
+        </button>
+      )}
+      {universe && <Universe image={activePreset === 'text' ? null : imageObj} text={userText} lang={lang} onClose={() => setUniverse(false)} />}
 
       {shot > 0 && (
         <div className="fixed inset-0 z-40 flex items-center justify-center pointer-events-none text-[35vmin] font-black text-white drop-shadow-2xl">
